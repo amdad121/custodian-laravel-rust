@@ -1,0 +1,39 @@
+[package]
+name = "custodian-laravel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Roles and permissions for Laravel Rust"
+repository = "https://github.com/amdad121/custodian-laravel-rust"
+keywords = ["laravel", "roles", "permissions", "acl", "authorization"]
+categories = ["authentication", "web-programming"]
+
+[lib]
+name = "custodian_laravel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "custodian"
+path = "src/bin/custodian.rs"
+required-features = ["cli"]
+
+[features]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite"]
+cli = ["sqlite", "dep:clap"]
+laravel = ["dep:laravel-rust", "sqlite"]
+
+[dependencies]
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+clap = { version = "4.5", features = ["derive", "env"], optional = true }
+laravel-rust = { version = "0.2", default-features = false, features = [
+    "database-sqlite",
+], optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
