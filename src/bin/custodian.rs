@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use custodian_laravel::{Custodian, NewPermission, NewRole, Result, SqliteStore};
+use custodian_laravel::{Custodian, Error, NewPermission, NewRole, Result, SqliteStore};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,7 +23,7 @@ struct Cli {
     #[arg(
         long,
         global = true,
-        default_value = "custodian.sqlite",
+        default_value = "database/database.sqlite",
         env = "CUSTODIAN_DATABASE"
     )]
     database: PathBuf,
@@ -181,10 +181,20 @@ fn main() -> ExitCode {
 
 #[allow(clippy::too_many_lines)]
 fn run(cli: Cli) -> Result<()> {
-    let store = SqliteStore::open(&cli.database)?;
-    store.migrate()?;
+    if let Some(parent) = cli.database.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| Error::Storage(error.to_string()))?;
+        }
+    }
 
+    let store = SqliteStore::open(&cli.database)?;
     let custodian = Custodian::new(store).with_wildcards(!cli.no_wildcards);
+
+    // `doctor` must be able to report a missing schema, so it does not
+    // migrate first. Every other command migrates on demand.
+    if !matches!(&cli.command, Command::Doctor) {
+        custodian.store().migrate()?;
+    }
 
     match cli.command {
         Command::Migrate => {
@@ -356,14 +366,25 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Command::Doctor => {
-            let roles = custodian.roles()?;
-            let permissions = custodian.permissions()?;
-            let wildcards = custodian.wildcard_permissions()?;
+            let tables = custodian.store().tables();
+            let mut missing = Vec::new();
 
             println!("Database: {}", cli.database.display());
-            println!("Roles table: ok ({} rows)", roles.len());
-            println!("Permissions table: ok ({} rows)", permissions.len());
-            println!("Wildcards: ok ({} rows)", wildcards.len());
+
+            for (label, table) in [
+                ("roles", tables.roles.as_str()),
+                ("permissions", tables.permissions.as_str()),
+                ("permission_role", tables.permission_role.as_str()),
+                ("role_user", tables.role_user.as_str()),
+            ] {
+                if custodian.store().table_exists(table)? {
+                    println!("{label} table [{table}]: ok");
+                } else {
+                    println!("{label} table [{table}]: MISSING");
+                    missing.push(table.to_string());
+                }
+            }
+
             println!(
                 "Wildcard matching: {}",
                 if custodian.config().wildcard_enabled {
@@ -372,6 +393,21 @@ fn run(cli: Cli) -> Result<()> {
                     "disabled"
                 }
             );
+
+            if !missing.is_empty() {
+                return Err(Error::Storage(format!(
+                    "missing table(s): {}",
+                    missing.join(", ")
+                )));
+            }
+
+            let roles = custodian.roles()?;
+            let permissions = custodian.permissions()?;
+            let wildcards = custodian.wildcard_permissions()?;
+
+            println!("Roles table: ok ({} rows)", roles.len());
+            println!("Permissions table: ok ({} rows)", permissions.len());
+            println!("Wildcards: ok ({} rows)", wildcards.len());
         }
     }
 

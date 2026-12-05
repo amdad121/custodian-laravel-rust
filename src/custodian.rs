@@ -163,6 +163,15 @@ impl<S: Store> Custodian<S> {
         }
     }
 
+    /// Find a role by its unique name, without the numeric-ID fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the store fails.
+    pub fn find_role_by_name(&self, name: &str) -> Result<Option<Role>> {
+        self.store.find_role_by_name(name)
+    }
+
     /// All roles.
     ///
     /// # Errors
@@ -230,11 +239,15 @@ impl<S: Store> Custodian<S> {
     ///
     /// Returns [`Error::NotFound`] for an unknown role identifier.
     pub fn assign_role(&self, subject_id: i64, roles: &[Identifier]) -> Result<Vec<i64>> {
+        // Resolve every identifier before attaching anything, so an unknown
+        // name cannot leave a partial assignment behind (PHP parity).
+        let resolved = roles
+            .iter()
+            .map(|identifier| self.resolve_role(identifier))
+            .collect::<Result<Vec<_>>>()?;
         let mut attached = Vec::new();
 
-        for identifier in roles {
-            let role = self.resolve_role(identifier)?;
-
+        for role in resolved {
             if self.store.attach_role(subject_id, role.id)? {
                 attached.push(role.id);
             }
@@ -560,6 +573,15 @@ impl<S: Store> Custodian<S> {
         }
     }
 
+    /// Find a permission by its unique name, without the numeric-ID fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the store fails.
+    pub fn find_permission_by_name(&self, name: &str) -> Result<Option<Permission>> {
+        self.store.find_permission_by_name(name)
+    }
+
     /// All permissions.
     ///
     /// # Errors
@@ -623,11 +645,15 @@ impl<S: Store> Custodian<S> {
         permissions: &[Identifier],
     ) -> Result<Vec<i64>> {
         let role = self.resolve_role(role)?;
+        // Resolve every identifier before attaching anything, so an unknown
+        // name cannot leave a partial grant behind (PHP parity).
+        let resolved = permissions
+            .iter()
+            .map(|identifier| self.resolve_permission(identifier))
+            .collect::<Result<Vec<_>>>()?;
         let mut attached = Vec::new();
 
-        for identifier in permissions {
-            let permission = self.resolve_permission(identifier)?;
-
+        for permission in resolved {
             if self.store.attach_permission(role.id, permission.id)? {
                 attached.push(permission.id);
             }
@@ -813,16 +839,57 @@ impl<S: Store> Custodian<S> {
     /// Returns an error when the store fails.
     pub fn has_permission(&self, subject_id: i64, permission: &str) -> Result<bool> {
         let held = self.get_permission_names(subject_id)?;
+        Ok(permission_held(
+            permission,
+            &held,
+            self.config.wildcard_enabled,
+        ))
+    }
 
-        if held.iter().any(|name| name == permission) {
-            return Ok(true);
-        }
+    /// Whether the subject holds at least one of the given permissions.
+    ///
+    /// Permission names are loaded once, so this is cheaper than calling
+    /// [`has_permission`](Self::has_permission) in a loop. An empty list is
+    /// false, matching the middleware rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn has_any_permission<I, T>(&self, subject_id: i64, permissions: I) -> Result<bool>
+    where
+        I: IntoIterator<Item = T>,
+        T: AsRef<str>,
+    {
+        let held = self.get_permission_names(subject_id)?;
 
-        if !self.config.wildcard_enabled {
+        Ok(permissions.into_iter().any(|permission| {
+            permission_held(permission.as_ref(), &held, self.config.wildcard_enabled)
+        }))
+    }
+
+    /// Whether the subject holds every one of the given permissions.
+    ///
+    /// Permission names are loaded once. An empty list is false, matching
+    /// the middleware rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn has_all_permissions<I, T>(&self, subject_id: i64, permissions: I) -> Result<bool>
+    where
+        I: IntoIterator<Item = T>,
+        T: AsRef<str>,
+    {
+        let held = self.get_permission_names(subject_id)?;
+        let mut wanted = permissions.into_iter().peekable();
+
+        if wanted.peek().is_none() {
             return Ok(false);
         }
 
-        Ok(matches_wildcard(permission, &held))
+        Ok(wanted.all(|permission| {
+            permission_held(permission.as_ref(), &held, self.config.wildcard_enabled)
+        }))
     }
 
     /// Whether the subject holds a permission model by name.
@@ -849,6 +916,11 @@ impl<S: Store> Custodian<S> {
             .iter()
             .any(|name| name == "*"))
     }
+}
+
+fn permission_held(permission: &str, held: &[String], wildcard_enabled: bool) -> bool {
+    held.iter().any(|name| name == permission)
+        || (wildcard_enabled && matches_wildcard(permission, held))
 }
 
 impl Identifier {

@@ -8,7 +8,8 @@ Roles and permissions for Laravel Rust applications.
 - Protected roles cannot be deleted.
 - Audit events are dispatched only after a mutation succeeds.
 - Middleware returns **401** for guests and **403** for authenticated users
-  without access. Permission middleware requires **all** listed permissions.
+  without access. All middleware accepts **any** of the listed values,
+  matching the PHP package.
 
 ## Install
 
@@ -60,6 +61,21 @@ synchronous (`rusqlite`); the migrations use Laravel's schema builder.
 
 ## Commands
 
+The crate ships a standalone CLI behind the `cli` feature:
+
+```bash
+cargo run --features cli -- migrate
+cargo run --features cli -- create-role admin --label "Administrator"
+cargo run --features cli -- create-permission posts.edit --label "Edit posts"
+cargo run --features cli -- assign-role 1 admin
+cargo run --features cli -- list-roles
+cargo run --features cli -- list-permissions
+cargo run --features cli -- doctor
+```
+
+Inside a Laravel Rust application the provider registers Laravel-style console
+commands instead:
+
 ```bash
 cargo run -- custodian:create-role admin "Administrator" 1
 cargo run -- custodian:create-permission posts.edit "Edit posts" admin
@@ -104,7 +120,9 @@ router.get("/posts", handler).middleware(RequirePermission::<User>::new(["posts.
 ```
 
 The guard returns `401` for guests and `403` for authenticated users without
-access.
+access, including users authenticated as another model type. All three
+middleware types accept **any** of the listed values, matching the PHP
+package. Permission checks are wildcard-aware.
 
 ## Gate semantics
 
@@ -117,6 +135,10 @@ access.
 
 For policies whose methods take arguments, use
 `custodian_before_with_arguments(user)` in the policy's `before`.
+
+> Laravel Rust has no global `Gate::before`. Every policy that should honour
+> Custodian must call `custodian_before` (or use an ability helper); omitting
+> it leaves that policy to the application.
 
 ## Standalone engine
 
@@ -147,16 +169,32 @@ let sink = Arc::new(RecordingEventSink::new());
 let custodian = Custodian::new(MemoryStore::new()).with_events(sink.clone());
 ```
 
+The Laravel provider accepts the same sink:
+
+```rust
+let provider = CustodianServiceProvider::new().with_events(sink.clone());
+```
+
 ## Notes
 
 - Storage is SQLite through the synchronous engine; migrations use Laravel's
   schema builder.
+- The store opens its own SQLite connection with a five-second
+  `busy_timeout` and WAL when the filesystem supports it. Custodian writes
+  commit independently of laravel-rust transactions, so an application
+  rollback does not undo a role/permission mutation.
+- When the Custodian tables have not been migrated, `custodian_before` and
+  `custodian_before_with_arguments` abstain and return `None`, matching the
+  PHP package; policy checks keep working. `:memory:` databases are migrated
+  automatically by the provider.
+- Subject, role and permission IDs are `i64`. UUID or string user keys are
+  not supported; map them to integers or use a separate table.
 - Authorization is policy-based. Use `custodian_before` or the ability helpers.
 - Middleware is attached by value, so roles and permissions are constructor
   arguments.
 - Audit events go to an `EventSink`; implement it to forward events elsewhere.
 - `custodian:create-role` accepts a numeric user ID.
-- `custodian:doctor` checks the configured store.
+- `custodian:doctor` checks the configured store and all four tables.
 
 ## License
 

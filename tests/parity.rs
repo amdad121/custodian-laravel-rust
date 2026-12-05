@@ -408,22 +408,23 @@ fn middleware_returns_401_for_guests_and_403_for_missing_access() {
 }
 
 #[test]
-fn permission_middleware_requires_every_permission() {
+fn permission_middleware_requires_any_permission() {
     let c = service();
     c.assign_role_names(1, ["editor"]).unwrap();
 
+    // `editor` holds posts.edit only; any one match is enough (PHP parity).
     assert!(
         Middleware::Permission
-            .check(&c, Principal::roleable(1), &["posts.edit".to_string()])
+            .check(
+                &c,
+                Principal::roleable(1),
+                &["posts.edit".to_string(), "posts.delete".to_string()],
+            )
             .is_ok()
     );
 
     let error = Middleware::Permission
-        .check(
-            &c,
-            Principal::roleable(1),
-            &["posts.edit".to_string(), "posts.delete".to_string()],
-        )
+        .check(&c, Principal::roleable(1), &["users.create".to_string()])
         .unwrap_err();
     assert_eq!(error.status(), Some(403));
 }
@@ -479,6 +480,205 @@ fn sqlite_store_persists_and_migrates() {
     let deleted = c.delete_role("admin").unwrap();
     assert_eq!(deleted.subject_ids, vec![42]);
     assert!(!c.has_role(42, "admin").unwrap());
+}
+
+#[test]
+fn failed_multi_role_assignment_attaches_nothing_and_emits_nothing() {
+    let sink = Arc::new(RecordingEventSink::new());
+    let c = Custodian::new(MemoryStore::new()).with_events(sink.clone());
+    c.create_role_named("admin").unwrap();
+
+    let error = c.assign_role_names(1, ["admin", "missing"]).unwrap_err();
+
+    assert!(matches!(error, Error::NotFound { model: "role", .. }));
+    assert_eq!(c.get_role_names(1).unwrap(), Vec::<String>::new());
+    assert_eq!(sink.events(), Vec::new());
+}
+
+#[test]
+fn failed_multi_permission_grant_attaches_nothing_and_emits_nothing() {
+    let sink = Arc::new(RecordingEventSink::new());
+    let c = Custodian::new(MemoryStore::new()).with_events(sink.clone());
+    c.create_role_named("admin").unwrap();
+    c.create_permission_named("posts.edit").unwrap();
+
+    let error = c
+        .give_permission_names("admin", ["posts.edit", "missing"])
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::NotFound {
+            model: "permission",
+            ..
+        }
+    ));
+    assert_eq!(c.permissions_of_role("admin").unwrap(), Vec::new());
+    assert_eq!(sink.events(), Vec::new());
+}
+
+fn assert_role_duplicate_update<S: custodian_laravel::Store>(c: &Custodian<S>) {
+    c.create_role_named("a").unwrap();
+    let b = c.create_role_named("b").unwrap();
+    let mut renamed = b.clone();
+    renamed.name = "a".to_string();
+
+    assert!(matches!(
+        c.update_role(&renamed).unwrap_err(),
+        Error::Duplicate { model: "role", .. }
+    ));
+}
+
+#[test]
+fn duplicate_role_updates_are_duplicate_errors_in_both_stores() {
+    assert_role_duplicate_update(&Custodian::new(MemoryStore::new()));
+
+    let store = SqliteStore::in_memory().unwrap();
+    store.migrate().unwrap();
+    assert_role_duplicate_update(&Custodian::new(store));
+}
+
+fn assert_permission_duplicate_update<S: custodian_laravel::Store>(c: &Custodian<S>) {
+    c.create_permission_named("posts.edit").unwrap();
+    let other = c.create_permission_named("posts.delete").unwrap();
+    let mut renamed = other.clone();
+    renamed.name = "posts.edit".to_string();
+
+    assert!(matches!(
+        c.update_permission(&renamed).unwrap_err(),
+        Error::Duplicate {
+            model: "permission",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn duplicate_permission_updates_are_duplicate_errors_in_both_stores() {
+    assert_permission_duplicate_update(&Custodian::new(MemoryStore::new()));
+
+    let store = SqliteStore::in_memory().unwrap();
+    store.migrate().unwrap();
+    assert_permission_duplicate_update(&Custodian::new(store));
+}
+
+#[test]
+fn by_group_is_ascii_case_insensitive_in_both_stores() {
+    let memory = Custodian::new(MemoryStore::new());
+    memory.create_permission_named("posts.edit").unwrap();
+    assert_eq!(memory.permissions_by_group("POSTS").unwrap().len(), 1);
+
+    let store = SqliteStore::in_memory().unwrap();
+    store.migrate().unwrap();
+    let sqlite = Custodian::new(store);
+    sqlite.create_permission_named("posts.edit").unwrap();
+    assert_eq!(sqlite.permissions_by_group("POSTS").unwrap().len(), 1);
+}
+
+#[test]
+fn permission_checks_load_names_once_and_accept_any_or_all() {
+    let c = service();
+    c.assign_role_names(1, ["editor"]).unwrap(); // holds posts.edit
+
+    assert!(
+        c.has_any_permission(1, ["posts.delete", "posts.edit"])
+            .unwrap()
+    );
+    assert!(!c.has_any_permission(1, ["posts.delete"]).unwrap());
+    assert!(c.has_all_permissions(1, ["posts.edit"]).unwrap());
+    assert!(
+        !c.has_all_permissions(1, ["posts.edit", "posts.delete"])
+            .unwrap()
+    );
+    assert!(!c.has_any_permission(1, Vec::<String>::new()).unwrap());
+    assert!(!c.has_all_permissions(1, Vec::<String>::new()).unwrap());
+}
+
+#[test]
+fn table_exists_reports_schema_state() {
+    let store = SqliteStore::in_memory().unwrap();
+    assert!(!store.table_exists("permissions").unwrap());
+
+    store.migrate().unwrap();
+
+    assert!(store.table_exists("permissions").unwrap());
+    assert!(store.table_exists("role_user").unwrap());
+    assert!(!store.table_exists("missing").unwrap());
+}
+
+#[test]
+fn invalid_table_identifiers_are_rejected() {
+    assert!(
+        custodian_laravel::Tables::new("bad name", "permissions", "permission_role", "role_user")
+            .is_err()
+    );
+    assert!(
+        custodian_laravel::Tables::new("roles", "permissions", "permission_role", "x;y").is_err()
+    );
+}
+
+#[test]
+fn name_only_lookup_ignores_numeric_ids() {
+    let c = Custodian::new(MemoryStore::new());
+    let named = c.create_role_named("2").unwrap(); // id 1, name "2"
+    let other = c.create_role_named("other").unwrap(); // id 2
+
+    assert_eq!(c.find_role_by_name("2").unwrap().unwrap().id, named.id);
+    // The generic resolver prefers the numeric ID.
+    assert_eq!(c.resolve_role("2").unwrap().id, other.id);
+    assert!(c.find_role_by_name("missing").unwrap().is_none());
+
+    let permission = c.create_permission_named("2").unwrap(); // id 1, name "2"
+    c.create_permission_named("other").unwrap(); // id 2
+    assert_eq!(
+        c.find_permission_by_name("2").unwrap().unwrap().id,
+        permission.id
+    );
+}
+
+#[cfg(feature = "laravel")]
+#[test]
+fn ability_helper_grants_through_roles() {
+    use custodian_laravel::laravel::{CustodianSubject, custodian_ability_with};
+
+    struct User(i64);
+
+    impl CustodianSubject for User {
+        fn custodian_id(&self) -> i64 {
+            self.0
+        }
+    }
+
+    let store = SqliteStore::in_memory().unwrap();
+    store.migrate().unwrap();
+    let c = Custodian::new(store);
+    c.create_role_named("admin").unwrap();
+    c.assign_role_names(1, ["admin"]).unwrap();
+
+    let ability = custodian_ability_with::<User>(&c, "admin");
+
+    assert!(ability(&User(1)).unwrap().allowed());
+    assert!(!ability(&User(2)).unwrap().allowed());
+}
+
+#[cfg(feature = "laravel")]
+#[test]
+fn provider_accepts_an_event_sink() {
+    use custodian_laravel::laravel::CustodianServiceProvider;
+
+    let provider = CustodianServiceProvider::new().with_events(Arc::new(RecordingEventSink::new()));
+    drop(provider);
+}
+
+#[cfg(feature = "laravel")]
+#[test]
+fn provider_config_validation_rejects_bad_tables() {
+    use custodian_laravel::laravel::CustodianConfig;
+
+    let mut config = CustodianConfig::default();
+    config.tables.roles = "bad name".to_string();
+
+    assert!(config.validate().is_err());
 }
 
 #[cfg(feature = "laravel")]

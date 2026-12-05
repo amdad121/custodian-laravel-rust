@@ -9,6 +9,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         .get::<CustodianConfig>()
         .cloned()
         .unwrap_or_default();
+    config
+        .validate()
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
     let tables = &config.tables;
 
     tx.schema()
@@ -30,6 +33,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 .cascade_on_delete();
             table.foreign_id("user_id");
             table.primary(["role_id", "user_id"]);
+            table.index("user_id");
         })
         .await?;
 

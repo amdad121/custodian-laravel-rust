@@ -64,6 +64,13 @@ impl MemoryStore {
     }
 }
 
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 impl Store for MemoryStore {
     fn create_role(&self, role: NewRole) -> Result<Role> {
         let mut state = self.state()?;
@@ -270,7 +277,7 @@ impl Store for MemoryStore {
             .state()?
             .permissions
             .values()
-            .filter(|permission| permission.name.starts_with(&prefix))
+            .filter(|permission| starts_with_ignore_ascii_case(&permission.name, &prefix))
             .cloned()
             .collect();
         permissions.sort_by(|left, right| left.name.cmp(&right.name));

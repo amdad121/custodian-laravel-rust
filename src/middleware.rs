@@ -7,8 +7,8 @@
 //! * an authenticated principal that cannot hold roles, or lacks access, fails
 //!   with **403**;
 //! * parameters may be comma- or pipe-separated (`role:admin,editor`);
-//! * permission middleware requires **all** listed permissions, while role and
-//!   role-or-permission middleware require **any** one of them.
+//! * all three middleware types accept **any** one of the listed values,
+//!   matching the PHP package.
 
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
@@ -87,31 +87,32 @@ impl Middleware {
                     return Err(Error::http(403, "User does not have permission: "));
                 }
 
-                for permission in &items {
-                    if !custodian.has_permission(subject_id, permission)? {
-                        return Err(Error::http(
-                            403,
-                            format!("User does not have permission: {}", items.join(", ")),
-                        ));
-                    }
+                if custodian.has_any_permission(subject_id, items.iter().map(String::as_str))? {
+                    Ok(())
+                } else {
+                    Err(Error::http(
+                        403,
+                        format!("User does not have permission: {}", items.join(", ")),
+                    ))
                 }
-                Ok(())
             }
             Self::RoleOrPermission => {
-                for item in &items {
-                    if custodian.has_role(subject_id, item)?
-                        || custodian.has_permission(subject_id, item)?
-                    {
-                        return Ok(());
-                    }
+                let roles = items.iter().map(String::as_str);
+                let permissions = items.iter().map(String::as_str);
+
+                if custodian.has_any_role(subject_id, roles)?
+                    || custodian.has_any_permission(subject_id, permissions)?
+                {
+                    Ok(())
+                } else {
+                    Err(Error::http(
+                        403,
+                        format!(
+                            "User does not have role or permission: {}",
+                            items.join(", ")
+                        ),
+                    ))
                 }
-                Err(Error::http(
-                    403,
-                    format!(
-                        "User does not have role or permission: {}",
-                        items.join(", ")
-                    ),
-                ))
             }
         }
     }

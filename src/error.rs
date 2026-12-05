@@ -69,7 +69,7 @@ impl fmt::Display for Error {
             }
             Self::ProtectedRole(role) => write!(f, "Cannot delete protected role: {role}"),
             Self::Duplicate { model, name } => {
-                write!(f, "A {model} named already exists: {name}")
+                write!(f, "A {model} named {name} already exists")
             }
             Self::Http { message, .. } | Self::Storage(message) => f.write_str(message),
         }

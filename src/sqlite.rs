@@ -62,11 +62,26 @@ impl Tables {
             role_user: role_user.into(),
         };
 
+        tables.validate()?;
+
+        Ok(tables)
+    }
+
+    /// Validate every table name so none can break out of a query.
+    ///
+    /// Stores call this again when they are constructed, so a `Tables`
+    /// assembled through the public fields cannot bypass validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Storage`] when a name is empty or contains anything
+    /// other than ASCII letters, digits and underscores.
+    pub fn validate(&self) -> Result<()> {
         for name in [
-            &tables.roles,
-            &tables.permissions,
-            &tables.permission_role,
-            &tables.role_user,
+            &self.roles,
+            &self.permissions,
+            &self.permission_role,
+            &self.role_user,
         ] {
             if name.is_empty()
                 || !name
@@ -79,7 +94,7 @@ impl Tables {
             }
         }
 
-        Ok(tables)
+        Ok(())
     }
 }
 
@@ -114,11 +129,18 @@ impl SqliteStore {
 
     /// Wrap an existing connection.
     ///
+    /// Enables foreign keys, waits up to five seconds for a busy database,
+    /// and enables WAL when the filesystem supports it.
+    ///
     /// # Errors
     ///
-    /// Returns an error when foreign keys cannot be enabled.
+    /// Returns an error when the table names are invalid or foreign keys
+    /// cannot be enabled.
     pub fn from_connection(connection: Connection, tables: Tables) -> Result<Self> {
-        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
+        tables.validate()?;
+        connection.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        // WAL is best-effort: some filesystems do not support it.
+        let _ = connection.execute_batch("PRAGMA journal_mode = WAL;");
 
         Ok(Self {
             connection: Mutex::new(connection),
@@ -132,12 +154,33 @@ impl SqliteStore {
         &self.tables
     }
 
+    /// Whether a table exists in the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database cannot be queried.
+    pub fn table_exists(&self, table: &str) -> Result<bool> {
+        let connection = self.connection()?;
+        let exists = connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        Ok(exists)
+    }
+
     /// Create the schema if it does not exist. Safe to call repeatedly.
     ///
     /// # Errors
     ///
     /// Returns an error when a statement fails.
     pub fn migrate(&self) -> Result<()> {
+        self.tables.validate()?;
+
         let t = &self.tables;
         let sql = format!(
             r#"
@@ -175,6 +218,12 @@ impl SqliteStore {
                 user_id INTEGER NOT NULL,
                 PRIMARY KEY (role_id, user_id)
             );
+
+            CREATE INDEX IF NOT EXISTS {permission_role}_role_id_index
+                ON {permission_role} (role_id);
+
+            CREATE INDEX IF NOT EXISTS {role_user}_user_id_index
+                ON {role_user} (user_id);
             "#,
             roles = t.roles,
             permissions = t.permissions,
@@ -240,6 +289,17 @@ impl SqliteStore {
     }
 }
 
+/// True when SQLite rejected a write because a unique or primary key
+/// constraint was violated.
+fn is_unique_violation(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                || failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+    )
+}
+
 impl Store for SqliteStore {
     fn create_role(&self, role: NewRole) -> Result<Role> {
         let connection = self.connection()?;
@@ -260,7 +320,8 @@ impl Store for SqliteStore {
             });
         }
 
-        connection.execute(
+        let name = role.name.clone();
+        if let Err(error) = connection.execute(
             &format!(
                 "INSERT INTO {} (name, label, description, is_protected) VALUES (?1, ?2, ?3, ?4)",
                 self.tables.roles
@@ -271,7 +332,16 @@ impl Store for SqliteStore {
                 role.description,
                 i64::from(role.is_protected)
             ],
-        )?;
+        ) {
+            if is_unique_violation(&error) {
+                return Err(Error::Duplicate {
+                    model: "role",
+                    name,
+                });
+            }
+
+            return Err(error.into());
+        }
 
         let id = connection.last_insert_rowid();
 
@@ -282,7 +352,27 @@ impl Store for SqliteStore {
     fn update_role(&self, role: &Role) -> Result<Role> {
         let connection = self.connection()?;
 
-        let changed = connection.execute(
+        let duplicate = connection
+            .query_row(
+                &format!(
+                    "SELECT id FROM {} WHERE name = ?1 AND id <> ?2",
+                    self.tables.roles
+                ),
+                params![role.name, role.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+
+        if duplicate {
+            return Err(Error::Duplicate {
+                model: "role",
+                name: role.name.clone(),
+            });
+        }
+
+        let name = role.name.clone();
+        let changed = match connection.execute(
             &format!(
                 "UPDATE {} SET name = ?1, label = ?2, description = ?3, is_protected = ?4, \
                  updated_at = CURRENT_TIMESTAMP WHERE id = ?5",
@@ -295,7 +385,16 @@ impl Store for SqliteStore {
                 i64::from(role.is_protected),
                 role.id
             ],
-        )?;
+        ) {
+            Ok(changed) => changed,
+            Err(error) if is_unique_violation(&error) => {
+                return Err(Error::Duplicate {
+                    model: "role",
+                    name,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         if changed == 0 {
             return Err(Error::not_found("role", role.id));
@@ -410,8 +509,9 @@ impl Store for SqliteStore {
         }
 
         let normalized = permission.normalized();
+        let name = permission.name.clone();
 
-        connection.execute(
+        if let Err(error) = connection.execute(
             &format!(
                 "INSERT INTO {} (name, label, description, \"group\", is_wildcard) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -424,7 +524,16 @@ impl Store for SqliteStore {
                 normalized.group,
                 i64::from(normalized.is_wildcard)
             ],
-        )?;
+        ) {
+            if is_unique_violation(&error) {
+                return Err(Error::Duplicate {
+                    model: "permission",
+                    name,
+                });
+            }
+
+            return Err(error.into());
+        }
 
         let id = connection.last_insert_rowid();
 
@@ -445,7 +554,27 @@ impl Store for SqliteStore {
                 .to_string(),
         };
 
-        let changed = connection.execute(
+        let duplicate = connection
+            .query_row(
+                &format!(
+                    "SELECT id FROM {} WHERE name = ?1 AND id <> ?2",
+                    self.tables.permissions
+                ),
+                params![permission.name, permission.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+
+        if duplicate {
+            return Err(Error::Duplicate {
+                model: "permission",
+                name: permission.name.clone(),
+            });
+        }
+
+        let name = permission.name.clone();
+        let changed = match connection.execute(
             &format!(
                 "UPDATE {} SET name = ?1, label = ?2, description = ?3, \"group\" = ?4, \
                  is_wildcard = ?5, updated_at = CURRENT_TIMESTAMP WHERE id = ?6",
@@ -459,7 +588,16 @@ impl Store for SqliteStore {
                 i64::from(is_wildcard),
                 permission.id
             ],
-        )?;
+        ) {
+            Ok(changed) => changed,
+            Err(error) if is_unique_violation(&error) => {
+                return Err(Error::Duplicate {
+                    model: "permission",
+                    name,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         if changed == 0 {
             return Err(Error::not_found("permission", permission.id));
@@ -882,5 +1020,56 @@ impl Store for SqliteStore {
             .is_some();
 
         Ok(exists)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SqliteStore, Tables};
+    use rusqlite::Connection;
+
+    #[test]
+    fn invalid_table_names_are_rejected_by_new() {
+        assert!(Tables::new("bad name", "permissions", "permission_role", "role_user").is_err());
+        assert!(Tables::new("roles", "permissions", "permission_role", "").is_err());
+        assert!(Tables::new("roles", "permissions", "permission_role", "x;y").is_err());
+    }
+
+    #[test]
+    fn from_connection_rejects_invalid_table_names() {
+        let tables = Tables {
+            roles: "roles; DROP TABLE x".to_string(),
+            ..Tables::default()
+        };
+
+        let error = SqliteStore::from_connection(Connection::open_in_memory().unwrap(), tables)
+            .unwrap_err();
+        assert!(matches!(error, crate::Error::Storage(_)));
+    }
+
+    #[test]
+    fn table_exists_reports_schema_state() {
+        let store = SqliteStore::in_memory().unwrap();
+        assert!(!store.table_exists("permissions").unwrap());
+
+        store.migrate().unwrap();
+
+        assert!(store.table_exists("roles").unwrap());
+        assert!(store.table_exists("permissions").unwrap());
+        assert!(store.table_exists("permission_role").unwrap());
+        assert!(store.table_exists("role_user").unwrap());
+        assert!(!store.table_exists("missing").unwrap());
+    }
+
+    #[test]
+    fn busy_timeout_is_configured() {
+        let store = SqliteStore::in_memory().unwrap();
+        let timeout: i64 = store
+            .connection()
+            .unwrap()
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(timeout, 5000);
     }
 }

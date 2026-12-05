@@ -25,6 +25,7 @@
 
 use std::marker::PhantomData;
 use std::path::Path;
+use std::sync::Arc;
 
 use laravel::auth::{Access, Authenticatable};
 use laravel::config::{Config, Env};
@@ -36,6 +37,7 @@ use rusqlite::Connection;
 
 use crate::custodian::Custodian;
 use crate::error::Error as CustodianError;
+use crate::events::EventSink;
 use crate::model::{NewPermission, NewRole};
 use crate::sqlite::{SqliteStore, Tables};
 
@@ -98,13 +100,7 @@ impl CustodianConfig {
     /// Returns an error when a table name is empty or contains anything other
     /// than ASCII letters, digits, and underscores.
     pub fn validate(&self) -> crate::Result<()> {
-        Tables::new(
-            self.tables.roles.clone(),
-            self.tables.permissions.clone(),
-            self.tables.permission_role.clone(),
-            self.tables.role_user.clone(),
-        )
-        .map(|_| ())
+        self.tables.validate()
     }
 }
 
@@ -123,13 +119,17 @@ pub type LaravelCustodian = Custodian<LaravelStore>;
 /// ```
 pub struct CustodianServiceProvider {
     config: Option<CustodianConfig>,
+    events: Option<Arc<dyn EventSink>>,
 }
 
 impl CustodianServiceProvider {
     /// Create a provider that reads its settings from the environment.
     #[must_use]
     pub const fn new() -> Self {
-        Self { config: None }
+        Self {
+            config: None,
+            events: None,
+        }
     }
 
     /// Create a provider with explicit settings, such as in tests.
@@ -137,7 +137,15 @@ impl CustodianServiceProvider {
     pub fn with_config(config: CustodianConfig) -> Self {
         Self {
             config: Some(config),
+            events: None,
         }
+    }
+
+    /// Install an audit event sink for the registered service.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<dyn EventSink>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     fn config_from(&self, env: &Env) -> CustodianConfig {
@@ -159,27 +167,46 @@ impl ServiceProvider for CustodianServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        app.singleton(|app: Container| async move {
-            let config = app
-                .config()
-                .get::<CustodianConfig>()
-                .cloned()
-                .unwrap_or_default();
-            config.validate()?;
+        let events = self.events.clone();
 
-            let store = if config.database == ":memory:" {
-                SqliteStore::from_connection(Connection::open_in_memory()?, config.tables.clone())?
-            } else {
-                let path = Path::new(&config.database);
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
+        app.singleton(move |app: Container| {
+            let events = events.clone();
+
+            async move {
+                let config = app
+                    .config()
+                    .get::<CustodianConfig>()
+                    .cloned()
+                    .unwrap_or_default();
+                config.validate()?;
+
+                let store = if config.database == ":memory:" {
+                    // The application migrations run on laravel-rust's own
+                    // connection, which is a different in-memory database, so
+                    // migrate this store directly.
+                    let store = SqliteStore::from_connection(
+                        Connection::open_in_memory()?,
+                        config.tables.clone(),
+                    )?;
+                    store.migrate()?;
+                    store
+                } else {
+                    let path = Path::new(&config.database);
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
                     }
-                }
-                SqliteStore::from_connection(Connection::open(path)?, config.tables.clone())?
-            };
+                    SqliteStore::from_connection(Connection::open(path)?, config.tables.clone())?
+                };
 
-            Ok(Custodian::new(store).with_wildcards(config.wildcard_enabled))
+                let custodian = Custodian::new(store).with_wildcards(config.wildcard_enabled);
+
+                Ok(match events {
+                    Some(events) => custodian.with_events(events),
+                    None => custodian,
+                })
+            }
         });
 
         app.migrations().add(custodian_migrations());
@@ -239,6 +266,17 @@ pub async fn custodian_before<U: CustodianSubject>(
     ability: &str,
 ) -> laravel::Result<Option<bool>> {
     let custodian = laravel::container::resolve::<LaravelCustodian>().await?;
+
+    // Match the PHP gate hook: if the permissions table has not been
+    // migrated yet, abstain instead of failing the request.
+    if !custodian
+        .store()
+        .table_exists(&custodian.store().tables().permissions)
+        .map_err(map_error)?
+    {
+        return Ok(None);
+    }
+
     let subject = user.custodian_id();
     let granted = custodian
         .has_permission(subject, ability)
@@ -268,6 +306,15 @@ pub async fn custodian_before_with_arguments<U: CustodianSubject>(
     user: &U,
 ) -> laravel::Result<Option<bool>> {
     let custodian = laravel::container::resolve::<LaravelCustodian>().await?;
+
+    if !custodian
+        .store()
+        .table_exists(&custodian.store().tables().permissions)
+        .map_err(map_error)?
+    {
+        return Ok(None);
+    }
+
     let super_admin = custodian
         .is_super_admin(user.custodian_id())
         .map_err(map_error)?;
@@ -290,9 +337,11 @@ pub fn custodian_ability_with<'a, U: CustodianSubject>(
     ability: &'static str,
 ) -> impl Fn(&U) -> laravel::Result<Access> + Copy + 'a {
     move |user: &U| -> laravel::Result<Access> {
+        let subject = user.custodian_id();
         let allowed = custodian
-            .has_permission(user.custodian_id(), ability)
-            .map_err(map_error)?;
+            .has_permission(subject, ability)
+            .map_err(map_error)?
+            || custodian.has_role(subject, ability).map_err(map_error)?;
 
         Ok(if allowed {
             Access::allow()
@@ -321,24 +370,25 @@ pub fn custodian_role_ability_with<'a, U: CustodianSubject>(
 }
 
 /// Build an ability that requires every one of the given permissions.
+///
+/// An empty list denies.
 pub fn custodian_permission_ability_with<'a, U: CustodianSubject>(
     custodian: &'a LaravelCustodian,
     permissions: &'static [&'static str],
 ) -> impl Fn(&U) -> laravel::Result<Access> + Copy + 'a {
     move |user: &U| -> laravel::Result<Access> {
-        for permission in permissions {
-            let allowed = custodian
-                .has_permission(user.custodian_id(), permission)
-                .map_err(map_error)?;
-            if !allowed {
-                return Ok(Access::deny(format!(
-                    "User does not have permission: {}",
-                    permissions.join(", ")
-                )));
-            }
-        }
+        let allowed = custodian
+            .has_all_permissions(user.custodian_id(), permissions.iter().copied())
+            .map_err(map_error)?;
 
-        Ok(Access::allow())
+        Ok(if allowed {
+            Access::allow()
+        } else {
+            Access::deny(format!(
+                "User does not have permission: {}",
+                permissions.join(", ")
+            ))
+        })
     }
 }
 
@@ -374,7 +424,7 @@ impl<U: Authenticatable + CustodianSubject> RequireRole<U> {
     }
 }
 
-/// Middleware requiring every one of the given permissions.
+/// Middleware requiring any one of the given permissions.
 pub struct RequirePermission<U>(Guard<U>);
 
 impl<U: Authenticatable + CustodianSubject> RequirePermission<U> {
@@ -424,8 +474,22 @@ impl<U: Authenticatable + CustodianSubject> Guard<U> {
     }
 
     async fn check(&self, request: &Request) -> laravel::Result<()> {
-        let Some(user) = request.user::<U>().await? else {
-            return Err(laravel::abort_with(401, "Unauthenticated."));
+        let user = match request.user::<U>().await {
+            Ok(Some(user)) => user,
+            Ok(None) => return Err(laravel::abort_with(401, "Unauthenticated.")),
+            Err(error) => {
+                // A user authenticated as another type cannot hold Custodian
+                // roles. The PHP package returns 403 for that case, so check
+                // whether anyone is authenticated before propagating the error.
+                if matches!(request.authenticated().await, Ok(true)) {
+                    return Err(laravel::abort_with(
+                        403,
+                        denied_message(&self.kind, &self.items.join(", ")),
+                    ));
+                }
+
+                return Err(error);
+            }
         };
 
         let custodian = laravel::container::resolve::<LaravelCustodian>().await?;
@@ -435,21 +499,22 @@ impl<U: Authenticatable + CustodianSubject> Guard<U> {
                 .has_any_role(subject, self.items.iter().map(String::as_str))
                 .map_err(map_error)?,
             GuardKind::Permission => {
-                let mut every = !self.items.is_empty();
-                for permission in &self.items {
-                    every &= custodian
-                        .has_permission(subject, permission)
-                        .map_err(map_error)?;
+                if self.items.is_empty() {
+                    false
+                } else {
+                    custodian
+                        .has_any_permission(subject, self.items.iter().map(String::as_str))
+                        .map_err(map_error)?
                 }
-                every
             }
             GuardKind::RoleOrPermission => {
-                let mut any = false;
-                for item in &self.items {
-                    any |= custodian.has_role(subject, item).map_err(map_error)?
-                        || custodian.has_permission(subject, item).map_err(map_error)?;
-                }
-                any
+                let roles = self.items.iter().map(String::as_str);
+                let permissions = self.items.iter().map(String::as_str);
+
+                custodian.has_any_role(subject, roles).map_err(map_error)?
+                    || custodian
+                        .has_any_permission(subject, permissions)
+                        .map_err(map_error)?
             }
         };
 
@@ -523,7 +588,10 @@ async fn create_role(
             role
         }
         Err(CustodianError::Duplicate { name, .. }) => {
-            let existing = custodian.resolve_role(&name).map_err(map_error)?;
+            let existing = custodian
+                .find_role_by_name(&name)
+                .map_err(map_error)?
+                .ok_or_else(|| map_error(CustodianError::not_found("role", name)))?;
             console.info(format!(
                 "Role already exists. ID of the role is #{}.",
                 existing.id
@@ -574,7 +642,10 @@ async fn create_permission(
             permission
         }
         Err(CustodianError::Duplicate { name, .. }) => {
-            let existing = custodian.resolve_permission(&name).map_err(map_error)?;
+            let existing = custodian
+                .find_permission_by_name(&name)
+                .map_err(map_error)?
+                .ok_or_else(|| map_error(CustodianError::not_found("permission", name)))?;
             console.info(format!(
                 "Permission already exists. ID of the permission is #{}.",
                 existing.id
@@ -604,6 +675,30 @@ async fn doctor(custodian: Inject<LaravelCustodian>, console: &mut Console) -> l
         "  wildcard.enabled: {}",
         custodian.config().wildcard_enabled
     ));
+
+    let tables = custodian.store().tables();
+    let mut missing = Vec::new();
+
+    for (label, table) in [
+        ("roles", tables.roles.as_str()),
+        ("permissions", tables.permissions.as_str()),
+        ("permission_role", tables.permission_role.as_str()),
+        ("role_user", tables.role_user.as_str()),
+    ] {
+        if custodian.store().table_exists(table).map_err(map_error)? {
+            console.success(format!("Table [{table}] ({label}): ok"));
+        } else {
+            console.error(format!("Table [{table}] ({label}): missing"));
+            missing.push(table.to_string());
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err(laravel::Error::msg(format!(
+            "Missing Custodian table(s): {}",
+            missing.join(", ")
+        )));
+    }
 
     match custodian.roles() {
         Ok(roles) => console.success(format!("Roles table: {} row(s)", roles.len())),
